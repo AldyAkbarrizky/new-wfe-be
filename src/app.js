@@ -34,11 +34,32 @@ function createApp({ config, repository }) {
 
   app.patch("/api/workflows/:id/next-workflow", async (request, response, next) => {
     try {
-      const payload = await repository.updateWorkflowNextTransition({
+      const payload = await repository.updateWorkflowTransition({
         sourceId: Number(request.params.id),
+        relationKind: "nextWorkflow",
         transitionIndex: request.body?.transitionIndex,
         expectedRawTargetId: request.body?.expectedRawTargetId,
         nextTargetWorkflowId: request.body?.nextTargetWorkflowId ?? null,
+      });
+
+      response.json({
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch("/api/workflows/:id/transition", async (request, response, next) => {
+    try {
+      const payload = await repository.updateWorkflowTransition({
+        sourceId: Number(request.params.id),
+        relationKind: request.body?.relationKind,
+        transitionIndex: request.body?.transitionIndex,
+        expectedRawTargetId: request.body?.expectedRawTargetId,
+        nextTargetWorkflowId: request.body?.nextTargetWorkflowId ?? null,
+        nextRelationKind: request.body?.nextRelationKind ?? null,
       });
 
       response.json({

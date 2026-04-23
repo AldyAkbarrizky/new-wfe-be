@@ -45,8 +45,28 @@ function normalizeWorkflowTargetId(value) {
   return normalized === "" ? null : normalized;
 }
 
-function serializeNextWorkflow(ids) {
+function serializePipeSeparatedValues(ids) {
   return ids.join("|");
+}
+
+function normalizeRelationKind(value) {
+  if (value === "nextWorkflow" || value === "nextSequential") {
+    return value;
+  }
+
+  return null;
+}
+
+function getRelationColumnName(relationKind) {
+  if (relationKind === "nextWorkflow") {
+    return "next_workflow";
+  }
+
+  if (relationKind === "nextSequential") {
+    return "next_sequential";
+  }
+
+  return null;
 }
 
 function isVisibleWorkflow(item) {
@@ -117,11 +137,13 @@ function createWorkflowRepository(config) {
     return result.recordset[0] ?? null;
   }
 
-  async function updateWorkflowNextTransition({
+  async function updateWorkflowTransition({
     sourceId,
+    relationKind,
     transitionIndex,
     expectedRawTargetId,
     nextTargetWorkflowId,
+    nextRelationKind,
   }) {
     ensureDatabaseConfigured();
 
@@ -136,6 +158,33 @@ function createWorkflowRepository(config) {
       );
     }
 
+    const normalizedRelationKind = normalizeRelationKind(relationKind);
+    if (!normalizedRelationKind) {
+      throw createConfiguredError(
+        "`relationKind` harus bernilai `nextWorkflow` atau `nextSequential`.",
+        400,
+      );
+    }
+
+    const normalizedNextRelationKind = nextRelationKind
+      ? normalizeRelationKind(nextRelationKind)
+      : null;
+    if (nextRelationKind && !normalizedNextRelationKind) {
+      throw createConfiguredError(
+        "`nextRelationKind` harus bernilai `nextWorkflow` atau `nextSequential`.",
+        400,
+      );
+    }
+
+    const sourceColumn = getRelationColumnName(normalizedRelationKind);
+    const destinationColumn = getRelationColumnName(
+      normalizedNextRelationKind ?? normalizedRelationKind,
+    );
+
+    if (!sourceColumn || !destinationColumn) {
+      throw createConfiguredError("Kolom relasi workflow tidak valid.", 400);
+    }
+
     const normalizedExpectedTargetId =
       normalizeWorkflowTargetId(expectedRawTargetId);
     const normalizedNextTargetId =
@@ -147,13 +196,19 @@ function createWorkflowRepository(config) {
     }
 
     const sourceWorkflowId = normalizeWorkflowTargetId(currentRow.workflow_id);
-    const currentNextWorkflowIds = splitPipeSeparatedValues(currentRow.next_workflow);
-    const currentRawTargetId = currentNextWorkflowIds[transitionIndex] ?? null;
+    const currentSourceIds = splitPipeSeparatedValues(currentRow[sourceColumn]);
+    const currentDestinationIds =
+      sourceColumn === destinationColumn
+        ? currentSourceIds
+        : splitPipeSeparatedValues(currentRow[destinationColumn]);
+    const currentRawTargetId = currentSourceIds[transitionIndex] ?? null;
     const isAppendOperation =
       normalizedNextTargetId &&
       !currentRawTargetId &&
       !normalizedExpectedTargetId &&
-      transitionIndex === currentNextWorkflowIds.length;
+      normalizedRelationKind === "nextWorkflow" &&
+      sourceColumn === destinationColumn &&
+      transitionIndex === currentSourceIds.length;
 
     if (!sourceWorkflowId) {
       throw createConfiguredError(
@@ -179,19 +234,35 @@ function createWorkflowRepository(config) {
       );
     }
 
-    let nextWorkflowIds;
+    let nextSourceIds = [...currentSourceIds];
+    let nextDestinationIds = [...currentDestinationIds];
+    let effectiveUpdatedTargetId = normalizedNextTargetId;
 
-    if (normalizedNextTargetId) {
-      if (normalizedNextTargetId === sourceWorkflowId) {
+    const isMovingRelation =
+      Boolean(normalizedNextRelationKind) &&
+      normalizedNextRelationKind !== normalizedRelationKind;
+
+    if (normalizedNextTargetId || isMovingRelation) {
+      const targetIdForValidation = isMovingRelation
+        ? currentRawTargetId
+        : normalizedNextTargetId;
+
+      if (!targetIdForValidation) {
+        throw createConfiguredError(
+          "Relasi edge yang dipilih sudah berubah. Reload data lalu coba lagi.",
+          409,
+        );
+      }
+
+      if (targetIdForValidation === sourceWorkflowId) {
         throw createConfiguredError(
           "Workflow tidak bisa diarahkan ke dirinya sendiri.",
           400,
         );
       }
 
-      const targetWorkflow = await findVisibleWorkflowByWorkflowId(
-        normalizedNextTargetId,
-      );
+      const targetWorkflow =
+        await findVisibleWorkflowByWorkflowId(targetIdForValidation);
       if (!targetWorkflow) {
         throw createConfiguredError(
           "Workflow tujuan tidak ditemukan atau tidak ditampilkan.",
@@ -199,8 +270,18 @@ function createWorkflowRepository(config) {
         );
       }
 
-      if (isAppendOperation) {
-        nextWorkflowIds = [...currentNextWorkflowIds, targetWorkflow.workflow_id];
+      effectiveUpdatedTargetId = targetWorkflow.workflow_id;
+
+      if (isMovingRelation) {
+        nextSourceIds = currentSourceIds.filter(
+          (_item, index) => index !== transitionIndex,
+        );
+        nextDestinationIds =
+          currentDestinationIds.includes(targetWorkflow.workflow_id)
+            ? [...currentDestinationIds]
+            : [...currentDestinationIds, targetWorkflow.workflow_id];
+      } else if (isAppendOperation) {
+        nextSourceIds = [...currentSourceIds, targetWorkflow.workflow_id];
       } else {
         if (!currentRawTargetId) {
           throw createConfiguredError(
@@ -209,8 +290,8 @@ function createWorkflowRepository(config) {
           );
         }
 
-        nextWorkflowIds = [...currentNextWorkflowIds];
-        nextWorkflowIds[transitionIndex] = targetWorkflow.workflow_id;
+        nextSourceIds = [...currentSourceIds];
+        nextSourceIds[transitionIndex] = targetWorkflow.workflow_id;
       }
     } else {
       if (!currentRawTargetId) {
@@ -220,21 +301,31 @@ function createWorkflowRepository(config) {
         );
       }
 
-      nextWorkflowIds = currentNextWorkflowIds.filter(
+      nextSourceIds = currentSourceIds.filter(
         (_item, index) => index !== transitionIndex,
       );
     }
 
-    const serializedNextWorkflow = serializeNextWorkflow(nextWorkflowIds);
+    const serializedSourceValue = serializePipeSeparatedValues(nextSourceIds);
+    const serializedDestinationValue = serializePipeSeparatedValues(
+      nextDestinationIds,
+    );
     const pool = await getPool();
-
-    await pool
+    const request = pool
       .request()
       .input("id", sql.Int, sourceId)
-      .input("nextWorkflow", serializedNextWorkflow)
-      .query(
-        `UPDATE ${config.workflowTable} SET next_workflow = @nextWorkflow WHERE id = @id`,
-      );
+      .input("sourceValue", serializedSourceValue);
+
+    let updateQuery = `UPDATE ${config.workflowTable} SET ${sourceColumn} = @sourceValue`;
+
+    if (sourceColumn !== destinationColumn) {
+      request.input("destinationValue", serializedDestinationValue);
+      updateQuery += `, ${destinationColumn} = @destinationValue`;
+    }
+
+    updateQuery += " WHERE id = @id";
+
+    await request.query(updateQuery);
 
     const updatedRow = await findWorkflowRowById(sourceId);
     if (!updatedRow) {
@@ -250,8 +341,10 @@ function createWorkflowRepository(config) {
       workflowId: sourceWorkflowId,
       nextWorkflow: updatedRow.next_workflow ?? "",
       nextWorkflowIds: updatedWorkflow.nextWorkflowIds,
+      nextSequential: updatedRow.next_sequential ?? "",
+      nextSequentialIds: updatedWorkflow.nextSequentialIds,
       removedTargetId: normalizedNextTargetId ? null : currentRawTargetId,
-      updatedTargetId: normalizedNextTargetId,
+      updatedTargetId: effectiveUpdatedTargetId,
     };
   }
 
@@ -330,7 +423,7 @@ function createWorkflowRepository(config) {
 
   return {
     getWorkflows,
-    updateWorkflowNextTransition,
+    updateWorkflowTransition,
     close,
   };
 }
