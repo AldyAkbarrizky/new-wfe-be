@@ -71,6 +71,23 @@ function createApp({ config, repository }) {
     }
   });
 
+  app.patch("/api/workflows/:id/position", async (request, response, next) => {
+    try {
+      const payload = await repository.updateWorkflowPosition({
+        sourceId: Number(request.params.id),
+        posX: request.body?.posX,
+        posY: request.body?.posY,
+      });
+
+      response.json({
+        ...payload,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.use((error, _request, response, _next) => {
     const statusCode = error.statusCode || 500;
 

@@ -45,6 +45,19 @@ function normalizeWorkflowTargetId(value) {
   return normalized === "" ? null : normalized;
 }
 
+function normalizePositionValue(value, fieldName) {
+  if (value === null || value === undefined || value === "") {
+    throw createConfiguredError(`\`${fieldName}\` wajib diisi.`, 400);
+  }
+
+  const normalized = Number(value);
+  if (!Number.isFinite(normalized)) {
+    throw createConfiguredError(`\`${fieldName}\` harus berupa angka.`, 400);
+  }
+
+  return normalized;
+}
+
 function serializePipeSeparatedValues(ids) {
   return ids.join("|");
 }
@@ -89,7 +102,10 @@ function createWorkflowRepository(config) {
     ensureDatabaseConfigured();
 
     if (!poolPromise) {
-      poolPromise = sql.connect(config.database);
+      poolPromise = sql.connect(config.database).catch((error) => {
+        poolPromise = null;
+        throw error;
+      });
     }
 
     return poolPromise;
@@ -348,6 +364,48 @@ function createWorkflowRepository(config) {
     };
   }
 
+  async function updateWorkflowPosition({ sourceId, posX, posY }) {
+    ensureDatabaseConfigured();
+
+    if (!Number.isInteger(sourceId) || sourceId <= 0) {
+      throw createConfiguredError("`sourceId` harus berupa integer positif.", 400);
+    }
+
+    const normalizedPosX = normalizePositionValue(posX, "posX");
+    const normalizedPosY = normalizePositionValue(posY, "posY");
+    const currentRow = await findWorkflowRowById(sourceId);
+
+    if (!currentRow) {
+      throw createConfiguredError("Workflow sumber tidak ditemukan.", 404);
+    }
+
+    const pool = await getPool();
+    await pool
+      .request()
+      .input("id", sql.Int, sourceId)
+      .input("posX", sql.Decimal(10, 2), normalizedPosX)
+      .input("posY", sql.Decimal(10, 2), normalizedPosY)
+      .query(
+        `UPDATE ${config.workflowTable} SET pos_x = @posX, pos_y = @posY WHERE id = @id`,
+      );
+
+    const updatedRow = await findWorkflowRowById(sourceId);
+    if (!updatedRow) {
+      throw createConfiguredError(
+        "Workflow sumber tidak ditemukan setelah update.",
+        500,
+      );
+    }
+
+    const updatedWorkflow = normalizeWorkflowRow(updatedRow);
+
+    return {
+      workflowId: updatedWorkflow.workflowId,
+      posX: updatedWorkflow.posX,
+      posY: updatedWorkflow.posY,
+    };
+  }
+
   async function getWorkflows(source) {
     const sourceMode = normalizeSource(source, config.defaultSource);
     const meta = {
@@ -424,6 +482,7 @@ function createWorkflowRepository(config) {
   return {
     getWorkflows,
     updateWorkflowTransition,
+    updateWorkflowPosition,
     close,
   };
 }

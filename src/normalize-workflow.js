@@ -36,6 +36,15 @@ function toBoolean(value, fallback = false) {
   return Boolean(value);
 }
 
+function toNullableNumber(value) {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+
+  const normalized = Number(value);
+  return Number.isFinite(normalized) ? normalized : null;
+}
+
 function normalizeWorkflowRow(row) {
   const workflowId =
     toNullableString(row.workflow_id ?? row.workflowId) || `WORKFLOW_${row.id}`;
@@ -80,6 +89,8 @@ function normalizeWorkflowRow(row) {
     createdBy: row.created_by ?? row.createdBy ?? null,
     modifiedDate: row.modified_date ?? row.modifiedDate ?? null,
     modifiedBy: row.modified_by ?? row.modifiedBy ?? null,
+    posX: toNullableNumber(row.pos_x ?? row.posX),
+    posY: toNullableNumber(row.pos_y ?? row.posY),
     isDeleted: toBoolean(row.is_deleted ?? row.isDeleted),
     isShow: toBoolean(row.is_show ?? row.isShow, true),
   };
